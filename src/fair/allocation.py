@@ -1,11 +1,20 @@
 import copy
+import time
+
 import matplotlib.pyplot as plt
 import networkx as nx
 import numpy as np
 
 from .agent import BaseAgent
 from .item import ScheduleItem
-from .optimization import StudentAllocationProgram
+from .market import (
+    candidate_bundles,
+    envy_pairs,
+    order_pairs,
+    select_candidates,
+    student_problems,
+)
+from .optimization import StudentAllocationProgram, student_constraints
 
 """Initializations functions"""
 
@@ -605,3 +614,196 @@ def yankee_swap(
                 nx.draw(exchange_graph, with_labels=True)
                 plt.show()
     return X
+
+
+def aceei(
+    agents: list[BaseAgent],
+    items: list[ScheduleItem],
+    valuations=None,
+    beta: float = 0.04,
+    epsilon: float = None,
+    warmup_step: float = 0.01,
+    step: float = 0.001,
+    warmup_iters: int = 100,
+    max_iters: int = 50,
+    priority: str = "eftb",
+    student_status_map: dict = None,
+    ilp_time_limit: float = None,
+    verbose: bool = False,
+    return_info: bool = False,
+):
+    """Practical A-CEEI (Approximate Competitive Equilibrium from Equal Incomes)
+
+    Follows the practical A-CEEI heuristic of Budish, Gao, Othman, Rubinstein and Zhang
+    (arXiv:2305.11406):
+
+    Items without seats are not for sale. Ties in demand are broken by price, then by
+    the total capacity of the bundle.
+
+    1. Initial budgets in [1 + beta/4, 1 + 3*beta/4], decreasing in the agents' priority
+       order (index 0 first), as in the sequential mechanisms.
+    2. Warm-up: tatonnement at the initial budgets, p <- max(0, p + warmup_step * z),
+       where z is the excess demand.
+    3. Refinement: each agent's demanded bundles for budgets within epsilon of their
+       initial budget are candidates; an integer program picks one per agent to minimize
+       oversubscription, then budget deviation, subject to the priority constraints;
+       prices are updated with step. Demand is computed only at the budgets where it
+       changes.
+    4. Stop when no item is oversubscribed or after max_iters refinement iterations,
+       returning the allocation with the least oversubscription found.
+
+    The clearing error is the total oversubscription. Undersubscription is not an error,
+    but it lowers prices in the update, which uses the full excess demand. The returned
+    allocation may exceed some capacities if no allocation without oversubscription was
+    found; the last column then shows negative remaining seats.
+
+    The priority constraints on the perturbation are one of:
+
+    * "eftb": no agent envies a lower-priority agent (EF-TB, as in Budish et al.); an
+      agent's value for another's bundle is that of its best feasible subset. With a
+      student_status_map, only envy toward agents of lower status is ruled out, which
+      is the downward envy of fair.fairness_metrics.EF_violations_responses; otherwise
+      every agent is ahead of all agents after it.
+    * "order": budgets stay strictly decreasing in priority order, which implies EF-TB.
+    * "none": budgets move freely within epsilon.
+
+    Args:
+        agents (list[BaseAgent]): Agents, ordered by priority
+        items (list[ScheduleItem]): Items
+        valuations (np.ndarray, optional): Agents by items matrix of values. Defaults to
+            None (binary valuations).
+        beta (float, optional): Width of the budget band. Defaults to 0.04.
+        epsilon (float, optional): Maximum budget perturbation. Defaults to beta / 4.
+        warmup_step (float, optional): Price step in the warm-up. Defaults to 0.01.
+        step (float, optional): Price step in the refinement. Defaults to 0.001.
+        warmup_iters (int, optional): Warm-up iterations. Defaults to 100.
+        max_iters (int, optional): Refinement iterations. Defaults to 50.
+        priority (str, optional): "eftb", "order" or "none". Defaults to "eftb".
+        student_status_map (dict, optional): Maps agent -> status int, higher statuses
+            first in the list of agents; used only by "eftb". Defaults to None.
+        ilp_time_limit (float, optional): Time limit per selection ILP, in seconds.
+            Defaults to None.
+        verbose (bool, optional): Print progress. Defaults to False.
+        return_info (bool, optional): Also return a dictionary with prices, budgets, the
+            clearing error history, and time spent per step. Defaults to False.
+
+    Raises:
+        ValueError: Thrown if priority is not one of the above, or if statuses increase
+            along the list of agents
+
+    Returns:
+        np.ndarray: len(items) x (len(agents) + 1) allocation matrix; the last column holds
+        the remaining seats of each item. If return_info, also a dictionary of diagnostics.
+    """
+    if priority not in ("eftb", "order", "none"):
+        raise ValueError(f"unknown priority constraints: {priority}")
+    statuses = None
+    if student_status_map is not None:
+        statuses = np.array([student_status_map[agent] for agent in agents])
+        # initial budgets decrease along the list, so statuses must not increase
+        if np.any(np.diff(statuses) > 0):
+            raise ValueError("agents must be ordered by non-increasing status")
+    epsilon = beta / 4 if epsilon is None else epsilon
+
+    # as in round_robin and yankee_swap, only desired items have value
+    utilities = np.zeros((len(agents), len(items)))
+    for i, agent in enumerate(agents):
+        desired = agent.get_desired_items_indexes(items)
+        utilities[i, desired] = 1 if valuations is None else valuations[i, desired]
+    capacities = np.array([item.capacity for item in items])
+    available = capacities > 0  # items without seats are not for sale
+    problems = student_problems(
+        utilities, student_constraints(agents), available, capacities
+    )
+    # initial budgets decrease evenly along the list, from 1 + 3*beta/4 to 1 + beta/4, so
+    # that perturbations of up to beta/4 keep every budget within [1, 1 + beta]
+    n = len(agents)
+    if n == 1:
+        initial_budgets = np.array([1 + beta / 2])
+    else:
+        initial_budgets = 1 + 3 * beta / 4 - (beta / 2) * np.arange(n) / (n - 1)
+    prices = np.zeros(len(items))
+
+    best = None
+    history = []
+    timing = {"warmup": 0.0, "candidates": 0.0, "pairs": 0.0, "selection": 0.0}
+    num_pairs = []
+
+    def record(phase, iteration, bundles, budgets):
+        nonlocal best
+        # clearing error: oversubscription only, empty seats are not an error
+        error = int(np.maximum(bundles.sum(axis=0) - capacities, 0).sum())
+        history.append((phase, iteration, error))
+        if verbose:
+            print(f"[{phase}] iter {iteration:3d} | oversubscription {error}")
+        if best is None or error < best["error"]:
+            best = {
+                "error": error,
+                "bundles": bundles,
+                "budgets": budgets,
+                "prices": prices.copy(),
+            }
+        return error
+
+    start = time.perf_counter()
+    for iteration in range(warmup_iters):
+        bundles = np.array(
+            [p.demand(prices, initial_budgets[i]) for i, p in enumerate(problems)]
+        )
+        if record("warmup", iteration, bundles, initial_budgets) == 0:
+            break
+        z = (
+            bundles.sum(axis=0) - capacities
+        )  # excess demand, negative if seats are left
+        prices = np.maximum(0.0, prices + warmup_step * z)
+    timing["warmup"] = time.perf_counter() - start
+
+    if best["error"] > 0:
+        for iteration in range(max_iters):
+            start = time.perf_counter()
+            candidates = candidate_bundles(problems, prices, initial_budgets, epsilon)
+            timing["candidates"] += time.perf_counter() - start
+
+            start = time.perf_counter()
+            if priority == "eftb":
+                forbidden = envy_pairs(candidates, problems, prices, statuses)
+            elif priority == "order":
+                forbidden = order_pairs(candidates)
+            else:
+                forbidden = None
+            num_pairs.append(0 if forbidden is None else len(forbidden))
+            timing["pairs"] += time.perf_counter() - start
+
+            start = time.perf_counter()
+            bundles, budgets = select_candidates(
+                candidates,
+                initial_budgets,
+                capacities,
+                epsilon,
+                forbidden,
+                ordered=priority == "order",
+                time_limit=ilp_time_limit,
+            )
+            timing["selection"] += time.perf_counter() - start
+            if record("refine", iteration, bundles, budgets) == 0:
+                break
+            z = bundles.sum(axis=0) - capacities
+            prices = np.maximum(0.0, prices + step * z)
+
+    X = np.zeros((len(items), len(agents) + 1), dtype=int)
+    X[:, : len(agents)] = best["bundles"].T
+    X[:, len(agents)] = capacities - best["bundles"].sum(axis=0)
+
+    if not return_info:
+        return X
+
+    info = {
+        "prices": best["prices"],
+        "budgets": best["budgets"],
+        "initial_budgets": initial_budgets,
+        "clearing_error": best["error"],
+        "history": history,
+        "timing": timing,
+        "num_pairs": num_pairs,
+    }
+    return X, info

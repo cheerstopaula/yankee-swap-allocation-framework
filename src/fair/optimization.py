@@ -176,3 +176,166 @@ class StudentAllocationProgram(IntegerLinearProgram):
         self.add_constraint(A.tocsr(), b.tocsr())
 
         return self
+
+
+def student_constraints(agents: list[BaseAgent]):
+    """Linear constraints A x <= b defining each student's feasible bundles
+
+    Args:
+        agents (list[BaseAgent]): Students, as passed to the allocation mechanisms
+
+    Returns:
+        list[tuple[scipy.sparse.csr_matrix, np.ndarray]]: One (A, b) pair per student,
+        where x is the indicator vector of a bundle over all items
+    """
+    constraints = []
+    for agent in agents:
+        constraint = agent.student.valuation.compile().constraints[0].to_sparse()
+        b = constraint.b
+        b = b.toarray() if scipy.sparse.issparse(b) else np.asarray(b)
+        constraints.append((scipy.sparse.csr_matrix(constraint.A), b.ravel()))
+
+    return constraints
+
+
+class StudentProblem:
+    """One student's demand problem, restricted to the items they value
+
+    Only items with positive value (and, optionally, available seats) can be part of an
+    optimal bundle, so the problem keeps those columns and the constraint rows that
+    involve them. Values are assumed to be integers, as with ratings.
+
+    Args:
+        utility (np.ndarray): Value of each item to the student
+        A (scipy.sparse.csr_matrix): Student's constraint matrix over all items
+        b (np.ndarray): Student's constraint limits
+        available (np.ndarray, optional): Boolean mask of items that can be bought.
+            Defaults to None (all items).
+        capacities (np.ndarray, optional): Seats per item, used to break remaining ties
+            in favor of larger items. Defaults to None (no such tie-breaking).
+    """
+
+    def __init__(self, utility, A, b, available=None, capacities=None):
+        utility = np.asarray(utility, dtype=float)
+        keep = utility > 0
+        if available is not None:
+            keep &= np.asarray(available, dtype=bool)
+        self.num_items = len(utility)
+        self.items = np.nonzero(keep)[0]
+        self.utility = utility[self.items]
+        A = scipy.sparse.csc_matrix(A)[:, self.items].tocsr()
+        rows = A.getnnz(axis=1) > 0
+        self.A = A[rows]
+        self.b = np.asarray(b, dtype=float)[rows]
+        self.capacities = (
+            np.zeros(len(self.items))
+            if capacities is None
+            else np.asarray(capacities, dtype=float)[self.items]
+        )
+
+    def _solve(self, c, extra):
+        if len(self.items) == 0:
+            return np.zeros(0, dtype=int)
+        res = scipy.optimize.milp(
+            c=c,
+            integrality=np.ones(len(self.items)),
+            bounds=scipy.optimize.Bounds(0, 1),
+            constraints=[scipy.optimize.LinearConstraint(self.A, ub=self.b), extra],
+            # exact optima: the default relative gap can miss the cheapest best bundle
+            options={"mip_rel_gap": 0},
+        )
+        if res.x is None:
+            return None
+        return np.round(res.x).astype(int)
+
+    def full(self, x):
+        """Indicator vector over all items for a bundle of the restricted items"""
+        bundle = np.zeros(self.num_items, dtype=int)
+        bundle[self.items] = x
+        return bundle
+
+    def demand(self, prices, budget):
+        """Best affordable bundle; among best bundles, the cheapest; then the largest
+
+        Ties in value are broken by price, then by total capacity of the bundle. The
+        capacity term cannot outweigh a price difference of 0.001 or more, which holds
+        when prices move in steps of at least 0.001, as in aceei.
+
+        Args:
+            prices (np.ndarray): Price of each item (all items)
+            budget (float): Budget
+
+        Raises:
+            ValueError: Thrown if no optimal bundle was found
+
+        Returns:
+            np.ndarray: Indicator vector of the demanded bundle over all items
+        """
+        p = np.asarray(prices, dtype=float)[self.items]
+        # a price term smaller than any value difference of 1 picks the cheapest best
+        # bundle, and a capacity term smaller than any price difference of 0.001 then
+        # picks the largest
+        price_weight = 1.0 / (1.0 + p.sum())
+        capacity_weight = price_weight * 1e-3 / (1.0 + self.capacities.sum())
+        c = -self.utility + price_weight * p - capacity_weight * self.capacities
+        x = self._solve(
+            c, scipy.optimize.LinearConstraint(p.reshape(1, -1), ub=budget + 1e-9)
+        )
+        if x is not None and p @ x > budget + 1e-9:
+            # HiGHS tolerates constraint violations of about 1e-6; resolve with a margin
+            x = self._solve(
+                c, scipy.optimize.LinearConstraint(p.reshape(1, -1), ub=budget - 1e-6)
+            )
+        if x is None:
+            raise ValueError("no optimal bundle found")
+        return self.full(x)
+
+    def next_improvement(self, prices, value):
+        """Cheapest bundle worth at least value + 1, or None if there is none
+
+        Its price is the smallest budget at which the student's demand improves on a
+        bundle of the given value.
+
+        Args:
+            prices (np.ndarray): Price of each item (all items)
+            value (float): Value of the current bundle
+
+        Returns:
+            np.ndarray | None: Indicator vector over all items, or None
+        """
+        p = np.asarray(prices, dtype=float)[self.items]
+        x = self._solve(
+            p,
+            scipy.optimize.LinearConstraint(self.utility.reshape(1, -1), lb=value + 1),
+        )
+        return None if x is None else self.full(x)
+
+    def best_within(self, bundle):
+        """Value of the student's best feasible subset of a bundle
+
+        This is the student's value for another student's bundle when checking envy, as
+        in fair.fairness_metrics.EF_violations_responses.
+
+        Args:
+            bundle (np.ndarray): Indicator vector over all items
+
+        Returns:
+            float: Value of the best subset that satisfies the student's constraints
+        """
+        idx = np.nonzero(np.asarray(bundle)[self.items] > 0)[0]
+        if len(idx) == 0:
+            return 0.0
+        if len(idx) <= 16:
+            subsets = (np.arange(2 ** len(idx))[:, None] >> np.arange(len(idx))) & 1
+            A = self.A[:, idx].toarray()
+            feasible = np.all(subsets @ A.T <= self.b + 1e-9, axis=1)
+            return float((subsets[feasible] @ self.utility[idx]).max())
+
+        res = scipy.optimize.milp(
+            c=-self.utility,
+            integrality=np.ones(len(self.items)),
+            bounds=scipy.optimize.Bounds(0, np.isin(np.arange(len(self.items)), idx)),
+            constraints=[scipy.optimize.LinearConstraint(self.A, ub=self.b)],
+            options={"mip_rel_gap": 0},
+        )
+        return float(self.utility @ np.round(res.x))
