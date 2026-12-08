@@ -13,29 +13,6 @@ from typing import NamedTuple
 import numpy as np
 import scipy
 
-from fair.optimization import StudentProblem
-
-
-def student_problems(utilities, constraints, available=None, capacities=None):
-    """Restricted demand problem of every student
-
-    Args:
-        utilities (np.ndarray): Students by items matrix of values
-        constraints (list): (A, b) pair per student, from
-            fair.optimization.student_constraints
-        available (np.ndarray, optional): Boolean mask of items that can be bought.
-            Defaults to None (all items).
-        capacities (np.ndarray, optional): Seats per item, for tie-breaking. Defaults to
-            None.
-
-    Returns:
-        list[StudentProblem]: One problem per student
-    """
-    return [
-        StudentProblem(utilities[i], A, b, available, capacities)
-        for i, (A, b) in enumerate(constraints)
-    ]
-
 
 class Candidates(NamedTuple):
     """Candidate bundles of all agents, one entry per candidate, grouped by agent
@@ -200,17 +177,20 @@ def select_candidates(
     candidates: Candidates,
     budgets,
     capacities,
+    prices,
     epsilon,
     forbidden=None,
     ordered=False,
     time_limit=None,
 ):
-    """Choose one candidate per agent, minimizing oversubscription, then budget deviation
+    """Choose one candidate per agent, minimizing the clearing error, then budget deviation
 
-    Solves the integer program over candidate bundles: binary y[k] selects candidate k,
-    and continuous o[j] >= 0 is the oversubscription of item j. The objective is the
-    total oversubscription plus a weighted total budget deviation, with a weight small
-    enough that deviation only breaks ties.
+    Solves the budget perturbation program of Budish et al.: binary y[k] selects
+    candidate k, continuous o[j] >= 0 is the oversubscription of item j, and continuous
+    u[j] >= 0 the empty seats of item j if its price is positive. Empty seats of free
+    items are not an error. The objective is the total oversubscription and empty seats
+    of priced items, plus a weighted total budget deviation, with a weight small enough
+    that deviation only breaks ties.
 
     Forbidden pairs of candidates (from order_pairs or envy_pairs) cannot both be
     chosen. Choosing every agent's candidate at their initial budget satisfies both
@@ -220,6 +200,8 @@ def select_candidates(
         candidates (Candidates): Candidates of all agents, from candidate_bundles
         budgets (np.ndarray): Initial budget of each agent
         capacities (np.ndarray): Seats per item
+        prices (np.ndarray): Price of each item; empty seats count as error only in
+            items with a positive price
         epsilon (float): Maximum budget perturbation
         forbidden (np.ndarray, optional): Pairs of candidate indices, one per row.
             Defaults to None (no pairs).
@@ -236,23 +218,27 @@ def select_candidates(
     """
     num_agents, num_items = len(budgets), len(capacities)
     num_y = len(candidates.agent)
+    num_vars = num_y + 2 * num_items  # y, then o, then u
     forbidden = np.zeros((0, 2), dtype=int) if forbidden is None else forbidden
+    priced = np.asarray(prices) > 0
 
     deviation = np.abs(candidates.budget - budgets[candidates.agent])
-    # oversubscription is integral, so a total deviation below 1 never outweighs it
+    # the clearing error is integral, so a total deviation below 1 never outweighs it
     weight = 1.0 / (num_agents * epsilon + 1.0)
-    c = np.concatenate([weight * deviation, np.ones(num_items)])
+    c = np.concatenate([weight * deviation, np.ones(2 * num_items)])
 
     # one candidate per agent
     choose = scipy.sparse.csr_matrix(
         (np.ones(num_y), (candidates.agent, np.arange(num_y))),
-        shape=(num_agents, num_y + num_items),
+        shape=(num_agents, num_vars),
     )
-    # seats taken - oversubscription <= capacity
+    # seats taken - oversubscription + empty seats = capacity for priced items, and
+    # <= capacity for free items, whose empty seats are fixed at 0 by their bounds
     seats = scipy.sparse.hstack(
         [
             scipy.sparse.csr_matrix(candidates.bundles.T),
             -scipy.sparse.identity(num_items),
+            scipy.sparse.identity(num_items),
         ]
     )
     # forbidden pairs: y[a] + y[c] <= 1
@@ -261,11 +247,13 @@ def select_candidates(
             np.ones(2 * len(forbidden)),
             (np.repeat(np.arange(len(forbidden)), 2), forbidden.ravel()),
         ),
-        shape=(len(forbidden), num_y + num_items),
+        shape=(len(forbidden), num_vars),
     )
     constraints = [
         scipy.optimize.LinearConstraint(choose, lb=1, ub=1),
-        scipy.optimize.LinearConstraint(seats.tocsr(), ub=capacities),
+        scipy.optimize.LinearConstraint(
+            seats.tocsr(), lb=np.where(priced, capacities, -np.inf), ub=capacities
+        ),
     ]
     if len(forbidden) > 0:
         constraints.append(scipy.optimize.LinearConstraint(pairs, ub=1))
@@ -273,10 +261,16 @@ def select_candidates(
     options = {} if time_limit is None else {"time_limit": time_limit}
     res = scipy.optimize.milp(
         c=c,
-        integrality=np.concatenate([np.ones(num_y), np.zeros(num_items)]),
+        integrality=np.concatenate([np.ones(num_y), np.zeros(2 * num_items)]),
         bounds=scipy.optimize.Bounds(
-            np.zeros(num_y + num_items),
-            np.concatenate([np.ones(num_y), np.full(num_items, np.inf)]),
+            np.zeros(num_vars),
+            np.concatenate(
+                [
+                    np.ones(num_y),
+                    np.full(num_items, np.inf),
+                    np.where(priced, np.inf, 0.0),
+                ]
+            ),
         ),
         constraints=constraints,
         options=options,

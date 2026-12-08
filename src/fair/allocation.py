@@ -12,9 +12,8 @@ from .market import (
     envy_pairs,
     order_pairs,
     select_candidates,
-    student_problems,
 )
-from .optimization import StudentAllocationProgram, student_constraints
+from .optimization import StudentAllocationProgram, StudentProblem, student_constraints
 
 """Initializations functions"""
 
@@ -622,12 +621,16 @@ def aceei(
     valuations=None,
     beta: float = 0.04,
     epsilon: float = None,
-    warmup_step: float = 0.01,
+    warmup_step: float = 0.005,
     step: float = 0.001,
-    warmup_iters: int = 100,
-    max_iters: int = 50,
+    warmup_iters: int = None,
+    max_iters: int = 200,
     priority: str = "eftb",
     student_status_map: dict = None,
+    tie_break: bool = True,
+    seed: int = 0,
+    stop: str = "cleared",
+    time_limit: float = None,
     ilp_time_limit: float = None,
     verbose: bool = False,
     return_info: bool = False,
@@ -646,16 +649,25 @@ def aceei(
        where z is the excess demand.
     3. Refinement: each agent's demanded bundles for budgets within epsilon of their
        initial budget are candidates; an integer program picks one per agent to minimize
-       oversubscription, then budget deviation, subject to the priority constraints;
+       the clearing error, then budget deviation, subject to the priority constraints;
        prices are updated with step. Demand is computed only at the budgets where it
        changes.
-    4. Stop when no item is oversubscribed or after max_iters refinement iterations,
-       returning the allocation with the least oversubscription found.
+    4. Stop when the market clears (see stop), after max_iters refinement iterations or
+       at the time limit, returning the allocation with the least clearing error found.
 
-    The clearing error is the total oversubscription. Undersubscription is not an error,
-    but it lowers prices in the update, which uses the full excess demand. The returned
-    allocation may exceed some capacities if no allocation without oversubscription was
-    found; the last column then shows negative remaining seats.
+    As in Budish et al., the clearing error is the total oversubscription plus the empty
+    seats of items with a positive price: an item that is not full should be free. Ties
+    break by oversubscription. The returned allocation may exceed some capacities if no
+    allocation without oversubscription was found; the last column then shows negative
+    remaining seats.
+
+    Values are assumed to be integers, as with ratings. Integer values often tie, e.g.
+    when a student rates two sections of a course alike, and then every indifferent
+    student demands the cheaper one at once, so that prices oscillate instead of
+    converging. With tie_break, each agent's values are scaled by 1000 and get random
+    integer noise smaller than 1000 summed over any of the agent's feasible bundles, so
+    the noise only reorders bundles of exactly equal value: bundles, best responses and
+    envy under the noisy values remain so under the given values.
 
     The priority constraints on the perturbation are one of:
 
@@ -670,26 +682,34 @@ def aceei(
     Args:
         agents (list[BaseAgent]): Agents, ordered by priority
         items (list[ScheduleItem]): Items
-        valuations (np.ndarray, optional): Agents by items matrix of values. Defaults to
-            None (binary valuations).
+        valuations (np.ndarray, optional): Agents by items matrix of integer values.
+            Defaults to None (binary valuations).
         beta (float, optional): Width of the budget band. Defaults to 0.04.
         epsilon (float, optional): Maximum budget perturbation. Defaults to beta / 4.
-        warmup_step (float, optional): Price step in the warm-up. Defaults to 0.01.
+        warmup_step (float, optional): Price step in the warm-up. Defaults to 0.005.
         step (float, optional): Price step in the refinement. Defaults to 0.001.
-        warmup_iters (int, optional): Warm-up iterations. Defaults to 100.
-        max_iters (int, optional): Refinement iterations. Defaults to 50.
+        warmup_iters (int, optional): Warm-up iterations. Defaults to None, i.e.
+            (1 + beta) / warmup_step, as in Budish et al.
+        max_iters (int, optional): Refinement iterations. Defaults to 200.
         priority (str, optional): "eftb", "order" or "none". Defaults to "eftb".
         student_status_map (dict, optional): Maps agent -> status int, higher statuses
             first in the list of agents; used only by "eftb". Defaults to None.
+        tie_break (bool, optional): Break ties in values with random noise. Defaults to
+            True.
+        seed (int, optional): Seed of the tie-breaking noise. Defaults to 0.
+        stop (str, optional): "cleared" stops at zero clearing error; "feasible" stops
+            at the first allocation without oversubscription. Defaults to "cleared".
+        time_limit (float, optional): Time limit for the whole run, in seconds. Defaults
+            to None.
         ilp_time_limit (float, optional): Time limit per selection ILP, in seconds.
             Defaults to None.
         verbose (bool, optional): Print progress. Defaults to False.
         return_info (bool, optional): Also return a dictionary with prices, budgets, the
-            clearing error history, and time spent per step. Defaults to False.
+            clearing error and its history, and time spent per step. Defaults to False.
 
     Raises:
-        ValueError: Thrown if priority is not one of the above, or if statuses increase
-            along the list of agents
+        ValueError: Thrown if priority or stop is not one of the above, or if statuses
+            increase along the list of agents
 
     Returns:
         np.ndarray: len(items) x (len(agents) + 1) allocation matrix; the last column holds
@@ -697,6 +717,8 @@ def aceei(
     """
     if priority not in ("eftb", "order", "none"):
         raise ValueError(f"unknown priority constraints: {priority}")
+    if stop not in ("cleared", "feasible"):
+        raise ValueError(f"unknown stopping rule: {stop}")
     statuses = None
     if student_status_map is not None:
         statuses = np.array([student_status_map[agent] for agent in agents])
@@ -704,6 +726,9 @@ def aceei(
         if np.any(np.diff(statuses) > 0):
             raise ValueError("agents must be ordered by non-increasing status")
     epsilon = beta / 4 if epsilon is None else epsilon
+    if warmup_iters is None:
+        warmup_iters = round((1 + beta) / warmup_step)
+    run_start = time.perf_counter()
 
     # as in round_robin and yankee_swap, only desired items have value
     utilities = np.zeros((len(agents), len(items)))
@@ -712,9 +737,18 @@ def aceei(
         utilities[i, desired] = 1 if valuations is None else valuations[i, desired]
     capacities = np.array([item.capacity for item in items])
     available = capacities > 0  # items without seats are not for sale
-    problems = student_problems(
-        utilities, student_constraints(agents), available, capacities
-    )
+    problems = [
+        StudentProblem(utilities[i], A, b, available, capacities)
+        for i, (A, b) in enumerate(student_constraints(agents))
+    ]
+    if tie_break:
+        # noise below 1000 / (largest bundle size) per item stays below 1000 in total
+        rng = np.random.default_rng(seed)
+        for problem in problems:
+            size = problem.max_bundle_size()
+            if size > 0:
+                noise = rng.integers(0, 999 // size + 1, size=len(problem.items))
+                problem.utility = 1000 * problem.utility + noise
     # initial budgets decrease evenly along the list, from 1 + 3*beta/4 to 1 + beta/4, so
     # that perturbations of up to beta/4 keep every budget within [1, 1 + beta]
     n = len(agents)
@@ -730,27 +764,41 @@ def aceei(
     num_pairs = []
 
     def record(phase, iteration, bundles, budgets):
+        """Keep the best allocation so far; True if the run should stop"""
         nonlocal best
-        # clearing error: oversubscription only, empty seats are not an error
-        error = int(np.maximum(bundles.sum(axis=0) - capacities, 0).sum())
-        history.append((phase, iteration, error))
+        z = bundles.sum(axis=0) - capacities
+        over = int(np.maximum(z, 0).sum())
+        empty = int(np.maximum(-z, 0)[prices > 0].sum())  # empty seats of priced items
+        history.append((phase, iteration, over, empty))
         if verbose:
-            print(f"[{phase}] iter {iteration:3d} | oversubscription {error}")
-        if best is None or error < best["error"]:
+            print(
+                f"[{phase}] iter {iteration:3d} | oversubscription {over} | "
+                f"empty priced seats {empty}"
+            )
+        if best is None or (over + empty, over) < (best["error"], best["over"]):
             best = {
-                "error": error,
+                "error": over + empty,
+                "over": over,
+                "empty": empty,
                 "bundles": bundles,
                 "budgets": budgets,
                 "prices": prices.copy(),
             }
-        return error
+        return over == 0 and (empty == 0 or stop == "feasible")
 
+    def out_of_time():
+        return time_limit is not None and time.perf_counter() - run_start > time_limit
+
+    done = False
     start = time.perf_counter()
     for iteration in range(warmup_iters):
+        if out_of_time():
+            break
         bundles = np.array(
             [p.demand(prices, initial_budgets[i]) for i, p in enumerate(problems)]
         )
-        if record("warmup", iteration, bundles, initial_budgets) == 0:
+        if record("warmup", iteration, bundles, initial_budgets):
+            done = True
             break
         z = (
             bundles.sum(axis=0) - capacities
@@ -758,37 +806,39 @@ def aceei(
         prices = np.maximum(0.0, prices + warmup_step * z)
     timing["warmup"] = time.perf_counter() - start
 
-    if best["error"] > 0:
-        for iteration in range(max_iters):
-            start = time.perf_counter()
-            candidates = candidate_bundles(problems, prices, initial_budgets, epsilon)
-            timing["candidates"] += time.perf_counter() - start
+    for iteration in range(0 if done else max_iters):
+        if out_of_time():
+            break
+        start = time.perf_counter()
+        candidates = candidate_bundles(problems, prices, initial_budgets, epsilon)
+        timing["candidates"] += time.perf_counter() - start
 
-            start = time.perf_counter()
-            if priority == "eftb":
-                forbidden = envy_pairs(candidates, problems, prices, statuses)
-            elif priority == "order":
-                forbidden = order_pairs(candidates)
-            else:
-                forbidden = None
-            num_pairs.append(0 if forbidden is None else len(forbidden))
-            timing["pairs"] += time.perf_counter() - start
+        start = time.perf_counter()
+        if priority == "eftb":
+            forbidden = envy_pairs(candidates, problems, prices, statuses)
+        elif priority == "order":
+            forbidden = order_pairs(candidates)
+        else:
+            forbidden = None
+        num_pairs.append(0 if forbidden is None else len(forbidden))
+        timing["pairs"] += time.perf_counter() - start
 
-            start = time.perf_counter()
-            bundles, budgets = select_candidates(
-                candidates,
-                initial_budgets,
-                capacities,
-                epsilon,
-                forbidden,
-                ordered=priority == "order",
-                time_limit=ilp_time_limit,
-            )
-            timing["selection"] += time.perf_counter() - start
-            if record("refine", iteration, bundles, budgets) == 0:
-                break
-            z = bundles.sum(axis=0) - capacities
-            prices = np.maximum(0.0, prices + step * z)
+        start = time.perf_counter()
+        bundles, budgets = select_candidates(
+            candidates,
+            initial_budgets,
+            capacities,
+            prices,
+            epsilon,
+            forbidden,
+            ordered=priority == "order",
+            time_limit=ilp_time_limit,
+        )
+        timing["selection"] += time.perf_counter() - start
+        if record("refine", iteration, bundles, budgets):
+            break
+        z = bundles.sum(axis=0) - capacities
+        prices = np.maximum(0.0, prices + step * z)
 
     X = np.zeros((len(items), len(agents) + 1), dtype=int)
     X[:, : len(agents)] = best["bundles"].T
@@ -802,6 +852,8 @@ def aceei(
         "budgets": best["budgets"],
         "initial_budgets": initial_budgets,
         "clearing_error": best["error"],
+        "oversubscription": best["over"],
+        "empty_priced_seats": best["empty"],
         "history": history,
         "timing": timing,
         "num_pairs": num_pairs,

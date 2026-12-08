@@ -310,6 +310,23 @@ class StudentProblem:
         )
         return None if x is None else self.full(x)
 
+    def max_bundle_size(self):
+        """Largest number of the restricted items in a feasible bundle
+
+        Returns:
+            int: Size of the largest bundle that satisfies the student's constraints
+        """
+        if len(self.items) == 0:
+            return 0
+        res = scipy.optimize.milp(
+            c=-np.ones(len(self.items)),
+            integrality=np.ones(len(self.items)),
+            bounds=scipy.optimize.Bounds(0, 1),
+            constraints=[scipy.optimize.LinearConstraint(self.A, ub=self.b)],
+            options={"mip_rel_gap": 0},
+        )
+        return int(round(-res.fun))
+
     def best_within(self, bundle):
         """Value of the student's best feasible subset of a bundle
 

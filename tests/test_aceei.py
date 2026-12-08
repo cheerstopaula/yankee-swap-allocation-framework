@@ -12,7 +12,7 @@ from fair.constraint import CourseTimeConstraint, MutualExclusivityConstraint
 from fair.fairness_metrics import EF_violations_responses
 from fair.feature import Course, Section, Slot, Weekday, slots_for_time_range
 from fair.item import ScheduleItem
-from fair.market import candidate_bundles, student_problems
+from fair.market import candidate_bundles
 from fair.optimization import StudentProblem, student_constraints
 from fair.simulation import RenaissanceMan
 
@@ -150,14 +150,30 @@ def test_undesired_items_are_not_allocated():
     assert not np.any(X[:, : len(students)].T[~desired])
 
 
+def test_max_bundle_size():
+    students, schedule, valuations = course_instance(num_students=6)
+    for i, (A, b) in enumerate(student_constraints(students)):
+        problem = StudentProblem(valuations[i], A, b)
+        if len(problem.items) > 16:
+            continue
+        sizes = [
+            len(subset)
+            for size in range(len(problem.items) + 1)
+            for subset in itertools.combinations(problem.items, size)
+            if np.all(A[:, list(subset)].sum(axis=1).A1 <= b + 1e-9)
+        ]
+        assert problem.max_bundle_size() == max(sizes)
+
+
 def test_candidate_bundles_match_fine_grid():
     students, schedule, valuations = course_instance(
         num_students=6, capacity_scale=0.02
     )
     capacities = np.array([item.capacity for item in schedule])
-    problems = student_problems(
-        valuations, student_constraints(students), capacities > 0
-    )
+    problems = [
+        StudentProblem(valuations[i], A, b, capacities > 0)
+        for i, (A, b) in enumerate(student_constraints(students))
+    ]
     budgets = np.full(len(students), 1.02)
     epsilon = 0.01
     rng = np.random.default_rng(2)
@@ -190,13 +206,19 @@ def test_candidate_bundles_match_fine_grid():
 
 
 @pytest.mark.parametrize(
-    "priority, by_status",
-    [("eftb", False), ("eftb", True), ("order", False), ("none", False)],
+    "priority, by_status, tie_break",
+    [
+        ("eftb", False, True),
+        ("eftb", True, True),
+        ("order", False, True),
+        ("none", False, True),
+        ("eftb", True, False),
+    ],
 )
-def test_aceei_output(priority, by_status):
-    """Budgets meet the priority constraints, every bundle is a best response, no
-    higher-priority student envies a lower-priority one (EF-TB), and oversubscription
-    is exact"""
+def test_aceei_output(priority, by_status, tie_break):
+    """Budgets meet the priority constraints, every bundle is a best response under the
+    given values (also with tie-breaking noise), no higher-priority student envies a
+    lower-priority one (EF-TB), and the clearing error is exact"""
     num_students = 20
     students, schedule, valuations = course_instance(num_students, capacity_scale=0.02)
     # four statuses of five students each, highest first; without them, every student
@@ -210,6 +232,7 @@ def test_aceei_output(priority, by_status):
         max_iters=10,
         priority=priority,
         student_status_map=statuses if by_status else None,
+        tie_break=tie_break,
         return_info=True,
     )
     capacities = np.array([item.capacity for item in schedule])
@@ -222,13 +245,21 @@ def test_aceei_output(priority, by_status):
     if priority == "order":
         assert np.all(np.diff(budgets) < 0)
 
-    # every bundle is the student's demand at the returned prices and budget
+    # every bundle is as valuable as the student's demand at the returned prices and
+    # budget under the given values (with tie-breaking, possibly another bundle of equal
+    # value), and exactly the demand without tie-breaking
     utilities = valuations
     constraints = student_constraints(students)
-    problems = student_problems(utilities, constraints, capacities > 0, capacities)
+    problems = [
+        StudentProblem(utilities[i], A, b, capacities > 0, capacities)
+        for i, (A, b) in enumerate(constraints)
+    ]
     for i, problem in enumerate(problems):
         bundle = allocation[:, i]
-        assert np.array_equal(problem.demand(prices, budgets[i]), bundle)
+        demand = problem.demand(prices, budgets[i])
+        assert utilities[i] @ bundle == utilities[i] @ demand
+        if not tie_break:
+            assert np.array_equal(demand, bundle)
         assert prices @ bundle <= budgets[i] + 1e-9
         assert np.all(constraints[i][0] @ bundle <= constraints[i][1] + 1e-9)
         # and it is optimal over all subsets of the student's items (where enumerable)
@@ -247,9 +278,14 @@ def test_aceei_output(priority, by_status):
         )
         assert envy[4] == 0
 
-    # oversubscription and remaining seats are consistent with the allocation
-    oversubscription = np.maximum(allocation.sum(axis=1) - capacities, 0).sum()
-    assert info["clearing_error"] == oversubscription
+    # the clearing error (oversubscription plus empty seats of priced sections) and the
+    # remaining seats are consistent with the allocation
+    z = allocation.sum(axis=1) - capacities
+    oversubscription = np.maximum(z, 0).sum()
+    empty_priced = np.maximum(-z, 0)[prices > 0].sum()
+    assert info["oversubscription"] == oversubscription
+    assert info["empty_priced_seats"] == empty_priced
+    assert info["clearing_error"] == oversubscription + empty_priced
     assert np.array_equal(X[:, num_students], capacities - allocation.sum(axis=1))
 
 
