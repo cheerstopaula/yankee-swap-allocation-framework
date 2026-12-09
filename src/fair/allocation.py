@@ -1,5 +1,6 @@
 import copy
 import time
+from collections import defaultdict
 
 import matplotlib.pyplot as plt
 import networkx as nx
@@ -59,6 +60,9 @@ def initialize_exchange_graph(items: list[ScheduleItem]):
         if item.capacity > 0:
             exchange_graph.add_edge(i, "t", weight=1)
     return exchange_graph
+
+
+"""Helper functions"""
 
 
 def get_bundle_from_allocation_matrix(
@@ -141,9 +145,6 @@ def get_gain_function(
         return w_i / (val + 1)
 
 
-"""Update allocation after finding the shortest path in exchange graph"""
-
-
 def update_allocation(
     X: type[np.ndarray],
     exchange_graph: type[nx.Graph],
@@ -208,9 +209,6 @@ def update_allocation(
             bundles[agent_picked].add(last_item)
             bundle_items[agent_picked].add(items[last_item])
     return X, exchange_graph, edge_matrix, edges, agents_involved, bundles, bundle_items
-
-
-"""Graph functions for the exchange graph"""
 
 
 def find_shortest_path(G: type[nx.Graph], start: str, end: str, weight=None):
@@ -359,6 +357,81 @@ def update_exchange_graph(
     return exchange_graph, edge_matrix, edges
 
 
+def deferred_acceptance(
+    agents: list[BaseAgent],
+    items: list[ScheduleItem],
+    X: type[np.ndarray],
+    desired_item_indexes: list[list[int]],
+    valuations=None,
+    required=None,
+):
+    """Single iteration of iterative_deferred_acceptance: student-proposing Gale-Shapley
+
+    Each student ranks the items they can still add to their current bundle in X
+    (desired items with seats left and positive marginal contribution), ties broken by item index.
+    Each item ranks the students who marked it as required first, then students in the order of agents.
+    Students propose down their rankings, and each item holds its highest-priority proposers up
+    to its remaining seats, rejecting the rest.
+    The matches are added to X and the remaining seats updated.
+
+    Args:
+        agents (list[BaseAgent]): List of agents from class BaseAgent, in priority order
+        items (list[ScheduleItem]): List of items from class BaseItem
+        X (type[np.ndarray]): Allocation matrix, updated in place
+        desired_item_indexes (list[list[int]]): Indices of each agent's desired items
+        valuations (np.ndarray, optional): Agents by items valuations. Defaults to None
+            (binary valuations).
+        required (np.ndarray, optional): Agents by items boolean matrix, True where the
+            agent marked the item as required. Defaults to None (no requirements).
+
+    Returns:
+        tuple[np.ndarray, int]: Updated allocation matrix, and number of items assigned
+        in this iteration
+    """
+    n = len(agents)
+    rankings = []
+    for i, agent in enumerate(agents):
+        bundle = get_bundle_from_allocation_matrix(X, items, i)
+        values = {}
+        for item_idx in desired_item_indexes[i]:
+            if X[item_idx, n] <= 0:
+                continue
+            value = agent.marginal_contribution(bundle, items[item_idx])
+            if valuations is not None:
+                value *= valuations[i, item_idx]
+            if value > 0:
+                values[item_idx] = value
+        # stable sort: equal values stay in item index order
+        rankings.append(sorted(values, key=lambda item_idx: -values[item_idx]))
+
+    def priority(i, item_idx):  # lower is better, considering requirements
+        return i - n * bool(required[i, item_idx]) if required is not None else i
+
+    proposals = [0] * n  # next position in each student's ranking
+    held = defaultdict(list)  # students each item holds
+    free = list(range(n - 1, -1, -1))
+    while free:
+        i = free.pop()
+        if proposals[i] == len(rankings[i]):
+            continue
+        item_idx = rankings[i][proposals[i]]
+        proposals[i] += 1
+        held[item_idx].append(i)
+        if len(held[item_idx]) > X[item_idx, n]:
+            rejected = max(held[item_idx], key=lambda j: priority(j, item_idx))
+            held[item_idx].remove(rejected)
+            free.append(rejected)
+
+    assigned = 0
+    for item_idx, students in held.items():
+        for i in students:
+            X[item_idx, i] = 1
+            X[item_idx, n] -= 1
+            assigned += 1
+
+    return X, assigned
+
+
 """Allocation algorithms"""
 
 
@@ -502,6 +575,39 @@ def round_robin(agents: list[BaseAgent], items: list[ScheduleItem], valuations=N
         else:
             players.remove(player)
             gain_vector[player] = float("-inf")
+
+    return X
+
+
+def iterative_deferred_acceptance(
+    agents: list[BaseAgent],
+    items: list[ScheduleItem],
+    valuations=None,
+    required=None,
+):
+    """Iterative deferred acceptance (GS+IAF of Utture et al., 2019)
+
+    Repeats rounds of student-proposing Gale-Shapley (deferred_acceptance), in which
+    each student gains at most one item, until a round assigns nothing.
+
+    Args:
+        agents (list[BaseAgent]): List of agents from class BaseAgent, in priority order
+        items (list[ScheduleItem]): List of items from class BaseItem
+        valuations (np.ndarray, optional): Agents by items valuations. Defaults to None
+            (binary valuations).
+        required (np.ndarray, optional): Agents by items boolean matrix, True where the
+            agent marked the item as required. Defaults to None (no requirements).
+
+    Returns:
+        X (type[np.ndarray]): allocation matrix
+    """
+    X = initialize_allocation_matrix(items, agents)
+    desired_item_indexes = [agent.get_desired_items_indexes(items) for agent in agents]
+    assigned = None
+    while assigned != 0:
+        X, assigned = deferred_acceptance(
+            agents, items, X, desired_item_indexes, valuations, required
+        )
 
     return X
 

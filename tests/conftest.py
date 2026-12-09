@@ -1,16 +1,19 @@
 import os
+from collections import defaultdict
 from typing import List
 
 import numpy as np
+import pandas as pd
 import pytest
 
+from fair.agent import LegacyStudent
 from fair.constraint import (
     CourseTimeConstraint,
     LinearConstraint,
     MutualExclusivityConstraint,
     PreferenceConstraint,
 )
-from fair.feature import Course, Section, Slot, Weekday
+from fair.feature import Course, Section, Slot, Weekday, slots_for_time_range
 from fair.item import ScheduleItem
 from fair.simulation import RenaissanceMan
 from fair.valuation import ConstraintSatifactionValuation
@@ -354,3 +357,71 @@ def student3(
 @pytest.fixture
 def bernoullis():
     return np.array([[1, 0, 1], [0, 1, 1]])
+
+
+SCHEDULE_PATH = os.path.join(
+    os.path.dirname(__file__), "../resources/fall2023schedule.csv"
+)
+
+
+def make_course_instance(num_students: int, seed: int = 0, capacity_scale: float = 0.5):
+    """Random students over the example schedule, as in scripts/run_allocation_algorithms.py"""
+    df = pd.read_csv(SCHEDULE_PATH)
+    course = Course(df["Catalog"].astype(str).unique().tolist())
+    slot = Slot.from_time_ranges(df["Mtg Time"].dropna().unique(), "15T")
+    weekday = Weekday()
+    section = Section(df["Section"].dropna().unique().tolist())
+    features = [course, slot, weekday, section]
+
+    schedule = []
+    topic_map = defaultdict(list)
+    for idx, (_, row) in enumerate(df.iterrows()):
+        item = ScheduleItem(
+            features,
+            [
+                str(row["Catalog"]),
+                slots_for_time_range(row["Mtg Time"], slot.times),
+                tuple(day.strip() for day in row["zc.days"].split(" ")),
+                row["Section"],
+            ],
+            index=idx,
+            capacity=round(row["CICScapacity"] * capacity_scale),
+        )
+        schedule.append(item)
+        topic_map[row["Categories"]].append(item)
+    topics = list(topic_map.values())
+
+    global_constraints = [
+        CourseTimeConstraint.from_items(schedule, slot, weekday, False),
+        MutualExclusivityConstraint.from_items(schedule, course, False),
+    ]
+    students = []
+    for i in range(num_students):
+        student = RenaissanceMan(
+            topics,
+            [min(len(topic), 5) for topic in topics],
+            3,
+            6,
+            course,
+            section,
+            global_constraints,
+            schedule,
+            seed=seed * num_students + i,
+        )
+        students.append(LegacyStudent(student, student.preferred_courses, course))
+
+    rng = np.random.default_rng(seed)
+    valuations = np.zeros((num_students, len(schedule)), dtype=int)
+    for i, student in enumerate(students):
+        desired = student.get_desired_items_indexes(schedule)
+        valuations[i, desired] = rng.integers(1, 8, size=len(desired))
+
+    # values only on desired items, as aceei sees them
+    return students, schedule, valuations
+
+
+@pytest.fixture
+def course_instance():
+    """Builder of random course instances: course_instance(num_students, seed,
+    capacity_scale) returns students, schedule and valuations"""
+    return make_course_instance

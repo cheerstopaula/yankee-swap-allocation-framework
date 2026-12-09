@@ -1,80 +1,13 @@
 import itertools
-import os
-from collections import defaultdict
 
 import numpy as np
-import pandas as pd
 import pytest
 
 from fair.agent import LegacyStudent
 from fair.allocation import aceei
-from fair.constraint import CourseTimeConstraint, MutualExclusivityConstraint
 from fair.fairness_metrics import EF_violations_responses
-from fair.feature import Course, Section, Slot, Weekday, slots_for_time_range
-from fair.item import ScheduleItem
 from fair.market import candidate_bundles
 from fair.optimization import StudentProblem, student_constraints
-from fair.simulation import RenaissanceMan
-
-SCHEDULE_PATH = os.path.join(
-    os.path.dirname(__file__), "../resources/fall2023schedule.csv"
-)
-
-
-def course_instance(num_students: int, seed: int = 0, capacity_scale: float = 0.5):
-    """Random students over the example schedule, as in scripts/run_allocation_algorithms.py"""
-    df = pd.read_csv(SCHEDULE_PATH)
-    course = Course(df["Catalog"].astype(str).unique().tolist())
-    slot = Slot.from_time_ranges(df["Mtg Time"].dropna().unique(), "15T")
-    weekday = Weekday()
-    section = Section(df["Section"].dropna().unique().tolist())
-    features = [course, slot, weekday, section]
-
-    schedule = []
-    topic_map = defaultdict(list)
-    for idx, (_, row) in enumerate(df.iterrows()):
-        item = ScheduleItem(
-            features,
-            [
-                str(row["Catalog"]),
-                slots_for_time_range(row["Mtg Time"], slot.times),
-                tuple(day.strip() for day in row["zc.days"].split(" ")),
-                row["Section"],
-            ],
-            index=idx,
-            capacity=round(row["CICScapacity"] * capacity_scale),
-        )
-        schedule.append(item)
-        topic_map[row["Categories"]].append(item)
-    topics = list(topic_map.values())
-
-    global_constraints = [
-        CourseTimeConstraint.from_items(schedule, slot, weekday, False),
-        MutualExclusivityConstraint.from_items(schedule, course, False),
-    ]
-    students = []
-    for i in range(num_students):
-        student = RenaissanceMan(
-            topics,
-            [min(len(topic), 5) for topic in topics],
-            3,
-            6,
-            course,
-            section,
-            global_constraints,
-            schedule,
-            seed=seed * num_students + i,
-        )
-        students.append(LegacyStudent(student, student.preferred_courses, course))
-
-    rng = np.random.default_rng(seed)
-    valuations = np.zeros((num_students, len(schedule)), dtype=int)
-    for i, student in enumerate(students):
-        desired = student.get_desired_items_indexes(schedule)
-        valuations[i, desired] = rng.integers(1, 8, size=len(desired))
-
-    # values only on desired items, as aceei sees them
-    return students, schedule, valuations
 
 
 def brute_force_demand(utility, A, b, prices, budget, candidates):
@@ -126,12 +59,12 @@ def test_demand_binary(renaissance1, renaissance2, schedule, course):
     check_demand(students, schedule, utilities, np.random.default_rng(0), trials=20)
 
 
-def test_demand_course_instance():
+def test_demand_course_instance(course_instance):
     students, schedule, valuations = course_instance(num_students=4)
     check_demand(students, schedule, valuations, np.random.default_rng(1), trials=10)
 
 
-def test_undesired_items_are_not_allocated():
+def test_undesired_items_are_not_allocated(course_instance):
     students, schedule, valuations = course_instance(
         num_students=6, capacity_scale=0.02
     )
@@ -150,7 +83,7 @@ def test_undesired_items_are_not_allocated():
     assert not np.any(X[:, : len(students)].T[~desired])
 
 
-def test_max_bundle_size():
+def test_max_bundle_size(course_instance):
     students, schedule, valuations = course_instance(num_students=6)
     for i, (A, b) in enumerate(student_constraints(students)):
         problem = StudentProblem(valuations[i], A, b)
@@ -165,7 +98,7 @@ def test_max_bundle_size():
         assert problem.max_bundle_size() == max(sizes)
 
 
-def test_candidate_bundles_match_fine_grid():
+def test_candidate_bundles_match_fine_grid(course_instance):
     students, schedule, valuations = course_instance(
         num_students=6, capacity_scale=0.02
     )
@@ -215,7 +148,7 @@ def test_candidate_bundles_match_fine_grid():
         ("eftb", True, False),
     ],
 )
-def test_aceei_output(priority, by_status, tie_break):
+def test_aceei_output(priority, by_status, tie_break, course_instance):
     """Budgets meet the priority constraints, every bundle is a best response under the
     given values (also with tie-breaking noise), no higher-priority student envies a
     lower-priority one (EF-TB), and the clearing error is exact"""
@@ -289,7 +222,7 @@ def test_aceei_output(priority, by_status, tie_break):
     assert np.array_equal(X[:, num_students], capacities - allocation.sum(axis=1))
 
 
-def test_aceei_status_order():
+def test_aceei_status_order(course_instance):
     """Students must be listed with non-increasing status"""
     students, schedule, valuations = course_instance(4, capacity_scale=0.02)
     statuses = {student: i for i, student in enumerate(students)}
