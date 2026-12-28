@@ -5,6 +5,7 @@ from collections import defaultdict
 import matplotlib.pyplot as plt
 import networkx as nx
 import numpy as np
+import scipy
 
 from .agent import BaseAgent
 from .item import ScheduleItem
@@ -444,6 +445,91 @@ def integer_linear_program(
     program = StudentAllocationProgram(orig_students, items).compile()
     opt_alloc = program.formulateUSW(valuations=valuations).solve()
     return opt_alloc.reshape(len(agents), len(items)).transpose()
+
+
+def required_integer_linear_program(
+    agents: list[BaseAgent],
+    items: list[ScheduleItem],
+    valuations=None,
+    required=None,
+    objective: str = "total",
+):
+    """Integer linear program that meets required courses as much as possible
+
+    A student meets a required course if they get any section of a course in which they
+    marked some section as required. The objective decides what "as much as possible"
+    means:
+
+    - "total": the number of required courses met, over all students
+    - "students": the number of students who meet at least one required course
+    - "share": the sum over students of the fraction of their required courses met, out
+      of the most they could meet in a bundle of their own (given their schedule
+      constraints and course limit, but not other students)
+
+    Among the allocations that are best for the objective, returns one of maximum
+    utilitarian welfare, as integer_linear_program.
+
+    Args:
+        agents (list[BaseAgent]): List of agents from class BaseAgent
+        items (list[ScheduleItem]): List of items from class BaseItem
+        valuations (np.ndarray, optional): Agents by items valuations. Defaults to None
+            (binary valuations).
+        required (np.ndarray, optional): Agents by items boolean matrix, True where the
+            agent marked the item as required. Defaults to None (no requirements).
+        objective (str, optional): "total", "students" or "share". Defaults to "total".
+
+    Returns:
+        X (type[np.ndarray]): allocation matrix, as in integer_linear_program
+    """
+    n, m = len(agents), len(items)
+    # weight 1 on every desired section of a required course; students get at most one
+    # section per course, so a student's weighted sum counts their required courses met
+    weights = np.zeros((n, m))
+    if required is not None:
+        for i, agent in enumerate(agents):
+            courses = {items[j].value(agent.course) for j in np.nonzero(required[i])[0]}
+            for j in agent.get_desired_items_indexes(items):
+                if items[j].value(agent.course) in courses:
+                    weights[i, j] = 1
+
+    orig_students = [student.student for student in agents]
+    program = StudentAllocationProgram(orig_students, items).compile()
+    goal = np.zeros(n * m)  # objective over all variables, to maximize
+    if objective == "total":
+        goal[:] = weights.flatten()
+    elif objective == "students":
+        # y_i = 1 only if student i meets some required course: y_i <= weighted sum
+        students = np.nonzero(weights.any(axis=1))[0]
+        y = program.add_variables(len(students))
+        goal = np.zeros(program.A.shape[1])
+        goal[y] = 1
+        rows = scipy.sparse.lil_matrix((len(students), program.A.shape[1]))
+        for row, i in enumerate(students):
+            rows[row, i * m + np.nonzero(weights[i])[0]] = -1
+            rows[row, y[row]] = 1
+        program.add_constraint(rows.tocsr(), np.zeros((len(students), 1)))
+    elif objective == "share":
+        # the most required courses each student could meet in a bundle of their own
+        capacities = np.array([item.capacity for item in items])
+        most = np.zeros(n, dtype=int)
+        for i, (A, b) in enumerate(student_constraints(agents)):
+            if weights[i].any():
+                problem = StudentProblem(weights[i], A, b, capacities > 0)
+                most[i] = round(weights[i] @ problem.demand(np.zeros(m), 1))
+        # fractions scaled by a common multiple of the denominators, to stay integers
+        scale = np.lcm.reduce(most[most > 0]) if np.any(most > 0) else 1
+        fractions = np.divide(scale, most, out=np.zeros(n), where=most > 0)
+        goal[:] = (weights * fractions[:, None]).flatten()
+    else:
+        raise ValueError(f"unknown objective: {objective}")
+
+    best = goal @ np.round(program.formulate(-goal).solve())
+    # keep the objective at its best (an integer, hence the margin of 0.5)
+    program.add_constraint(-goal.reshape(1, -1), np.array([[0.5 - best]]))
+    if valuations is not None:
+        valuations = valuations.flatten()
+    opt_alloc = program.formulateUSW(valuations=valuations).solve()
+    return opt_alloc[: n * m].reshape(n, m).transpose()
 
 
 def serial_dictatorship(

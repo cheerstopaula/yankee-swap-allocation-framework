@@ -17,6 +17,10 @@ class IntegerLinearProgram:
         self.c = None
         self.bounds = None
         self.constraint = None
+        # variables beyond the allocation, added by add_variables
+        self.extra_lb = np.zeros(0)
+        self.extra_ub = np.zeros(0)
+        self.extra_integrality = np.zeros(0)
 
     def compile(self):
         """Create a single (block) constraint matrix for all agents
@@ -70,8 +74,43 @@ class IntegerLinearProgram:
 
         return self
 
-    def formulateUSW(self, valuations=None):
-        """Put previously compiled constraints into scipy optimization format
+    def add_variables(self, count: int, lb=0, ub=1, integral=True):
+        """Add variables beyond the allocation, such as indicators
+
+        They are appended after the allocation variables, as columns of zeros in the
+        constraints, so that add_constraint can then use them.
+
+        Args:
+            count (int): Number of variables to add
+            lb (float, optional): Lower bound of the new variables. Defaults to 0.
+            ub (float, optional): Upper bound of the new variables. Defaults to 1.
+            integral (bool, optional): Whether the new variables are integers.
+                Defaults to True.
+
+        Raises:
+            AttributeError: Variables cannot be added until the ILP is compiled
+
+        Returns:
+            np.ndarray: Indices of the new variables
+        """
+        if self.A is None or self.b is None:
+            raise AttributeError("IntegerLinearProgram must be compiled first")
+
+        start = self.A.shape[1]
+        self.A = scipy.sparse.hstack(
+            [self.A, scipy.sparse.csr_matrix((self.A.shape[0], count))], format="csr"
+        )
+        self.extra_lb = np.concatenate([self.extra_lb, np.full(count, lb)])
+        self.extra_ub = np.concatenate([self.extra_ub, np.full(count, ub)])
+        self.extra_integrality = np.concatenate(
+            [self.extra_integrality, np.full(count, int(integral))]
+        )
+
+        return np.arange(start, start + count)
+
+    def formulate(self, c):
+        """Put previously compiled constraints into scipy optimization format, with
+        objective c (to minimize) over all variables
 
         Raises:
             AttributeError: ILP cannot be formulated until it is compiled
@@ -83,16 +122,38 @@ class IntegerLinearProgram:
             raise AttributeError("IntegerLinearProgram must be compiled first")
 
         n, m = self.A.shape
-        if valuations is None:
-            self.c = -np.ones((m,))
-        else:
-            self.c = -valuations
-        self.bounds = scipy.optimize.Bounds(0, 1)
+        num_allocation = m - len(self.extra_lb)
+        self.c = c
+        self.bounds = scipy.optimize.Bounds(
+            np.concatenate([np.zeros(num_allocation), self.extra_lb]),
+            np.concatenate([np.ones(num_allocation), self.extra_ub]),
+        )
         self.constraint = scipy.optimize.LinearConstraint(
             self.A, ub=self.b.toarray().reshape((n,))
         )
 
         return self
+
+    def formulateUSW(self, valuations=None):
+        """Put previously compiled constraints into scipy optimization format, with
+        utilitarian welfare as the objective
+
+        Raises:
+            AttributeError: ILP cannot be formulated until it is compiled
+
+        Returns:
+            IntegerLinearProgram: self
+        """
+        if self.A is None or self.b is None:
+            raise AttributeError("IntegerLinearProgram must be compiled first")
+
+        num_allocation = self.A.shape[1] - len(self.extra_lb)
+        if valuations is None:
+            c = -np.ones((num_allocation,))
+        else:
+            c = -valuations
+        # no weight on variables beyond the allocation
+        return self.formulate(np.concatenate([c, np.zeros(len(self.extra_lb))]))
 
     def solve(self):
         """Solve using scipy.optimize.milp (Mixed Integer Linear Programming)
@@ -101,10 +162,16 @@ class IntegerLinearProgram:
             ValueError: Thrown if no optimal solutuion was found
 
         Returns:
-            np.ndarray: optimal allocation
+            np.ndarray: optimal allocation, followed by any added variables
         """
+        num_allocation = self.A.shape[1] - len(self.extra_lb)
         res = scipy.optimize.milp(
-            c=self.c, integrality=1, bounds=self.bounds, constraints=self.constraint
+            c=self.c,
+            integrality=np.concatenate(
+                [np.ones(num_allocation), self.extra_integrality]
+            ),
+            bounds=self.bounds,
+            constraints=self.constraint,
         )
 
         if not res.success:
