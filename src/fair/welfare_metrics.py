@@ -1,7 +1,11 @@
 import copy
 import numpy as np
 from .agent import BaseAgent
-from .allocation import get_bundle_from_allocation_matrix
+from .allocation import (
+    get_bundle_from_allocation_matrix,
+    get_most_required,
+    get_required_weights,
+)
 from .item import ScheduleItem
 
 
@@ -124,3 +128,42 @@ def leximin(X: type[np.ndarray], agents: list[BaseAgent], items: list[ScheduleIt
     valuations.sort()
     valuations.reverse()
     return valuations
+
+
+def required_courses_met(
+    X: type[np.ndarray],
+    agents: list[BaseAgent],
+    items: list[ScheduleItem],
+    required=None,
+    objective: str = "total",
+):
+    """Compute how well an allocation meets the agents' required courses
+
+    An agent meets a required course if they get any desired section of a course in
+    which they marked some section as required, as in required_integer_linear_program.
+
+    Args:
+        X (type[np.ndarray]): Allocation matrix
+        agents (list[BaseAgent]): Agents from class BaseAgent
+        items (list[ScheduleItem]): Items from class BaseItem
+        required (np.ndarray, optional): Agents by items boolean matrix, True where the
+            agent marked the item as required. Defaults to None (no requirements).
+        objective (str, optional): "total" (required courses met, over all agents),
+            "students" (agents who meet at least one required course) or "share" (sum
+            over agents of the fraction of required courses met, out of the most they
+            could meet in a bundle of their own). Defaults to "total".
+
+    Returns:
+        float: value of the objective
+    """
+    weights = get_required_weights(agents, items, required)
+    met = np.sum(weights * np.round(X[:, : len(agents)]).T, axis=1)
+    if objective == "total":
+        return met.sum()
+    elif objective == "students":
+        return np.sum(met > 0)
+    elif objective == "share":
+        most = get_most_required(agents, items, weights)
+        return np.divide(met, most, out=np.zeros(len(met)), where=most > 0).sum()
+    else:
+        raise ValueError(f"unknown objective: {objective}")

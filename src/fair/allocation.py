@@ -146,6 +146,59 @@ def get_gain_function(
         return w_i / (val + 1)
 
 
+def get_required_weights(
+    agents: list[BaseAgent], items: list[ScheduleItem], required=None
+):
+    """Indicator of the desired sections of each agent's required courses
+
+    A course is required for an agent if they marked some section of it as required.
+    Agents get at most one section per course, so the weighted sum of a bundle counts
+    the required courses it meets.
+
+    Args:
+        agents (list[BaseAgent]): List of agents from class BaseAgent
+        items (list[ScheduleItem]): List of items from class BaseItem
+        required (np.ndarray, optional): Agents by items boolean matrix, True where the
+            agent marked the item as required. Defaults to None (no requirements).
+
+    Returns:
+        np.ndarray: Agents by items matrix, 1 on the desired sections of required courses
+    """
+    weights = np.zeros((len(agents), len(items)))
+    if required is not None:
+        for i, agent in enumerate(agents):
+            courses = {items[j].value(agent.course) for j in np.nonzero(required[i])[0]}
+            for j in agent.get_desired_items_indexes(items):
+                if items[j].value(agent.course) in courses:
+                    weights[i, j] = 1
+    return weights
+
+
+def get_most_required(
+    agents: list[BaseAgent], items: list[ScheduleItem], weights: type[np.ndarray]
+):
+    """Most required courses each agent could meet in a bundle of their own
+
+    Considers the agent's schedule constraints and course limit, and sections with no
+    seats, but not the other agents.
+
+    Args:
+        agents (list[BaseAgent]): List of agents from class BaseAgent
+        items (list[ScheduleItem]): List of items from class BaseItem
+        weights (np.ndarray): Agents by items matrix, from get_required_weights
+
+    Returns:
+        np.ndarray: Most required courses met by each agent
+    """
+    capacities = np.array([item.capacity for item in items])
+    most = np.zeros(len(agents), dtype=int)
+    for i, (A, b) in enumerate(student_constraints(agents)):
+        if weights[i].any():
+            problem = StudentProblem(weights[i], A, b, capacities > 0)
+            most[i] = round(weights[i] @ problem.demand(np.zeros(len(items)), 1))
+    return most
+
+
 def update_allocation(
     X: type[np.ndarray],
     exchange_graph: type[nx.Graph],
@@ -482,15 +535,7 @@ def required_integer_linear_program(
         X (type[np.ndarray]): allocation matrix, as in integer_linear_program
     """
     n, m = len(agents), len(items)
-    # weight 1 on every desired section of a required course; students get at most one
-    # section per course, so a student's weighted sum counts their required courses met
-    weights = np.zeros((n, m))
-    if required is not None:
-        for i, agent in enumerate(agents):
-            courses = {items[j].value(agent.course) for j in np.nonzero(required[i])[0]}
-            for j in agent.get_desired_items_indexes(items):
-                if items[j].value(agent.course) in courses:
-                    weights[i, j] = 1
+    weights = get_required_weights(agents, items, required)
 
     orig_students = [student.student for student in agents]
     program = StudentAllocationProgram(orig_students, items).compile()
@@ -509,13 +554,7 @@ def required_integer_linear_program(
             rows[row, y[row]] = 1
         program.add_constraint(rows.tocsr(), np.zeros((len(students), 1)))
     elif objective == "share":
-        # the most required courses each student could meet in a bundle of their own
-        capacities = np.array([item.capacity for item in items])
-        most = np.zeros(n, dtype=int)
-        for i, (A, b) in enumerate(student_constraints(agents)):
-            if weights[i].any():
-                problem = StudentProblem(weights[i], A, b, capacities > 0)
-                most[i] = round(weights[i] @ problem.demand(np.zeros(m), 1))
+        most = get_most_required(agents, items, weights)
         # fractions scaled by a common multiple of the denominators, to stay integers
         scale = np.lcm.reduce(most[most > 0]) if np.any(most > 0) else 1
         fractions = np.divide(scale, most, out=np.zeros(n), where=most > 0)

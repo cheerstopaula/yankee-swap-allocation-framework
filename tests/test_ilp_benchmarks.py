@@ -10,6 +10,7 @@ from fair.allocation import (
     round_robin,
 )
 from fair.optimization import student_constraints
+from fair.welfare_metrics import required_courses_met
 
 
 def required_sections(students, schedule, required):
@@ -51,7 +52,8 @@ def most_required(students, schedule, sections):
 
 
 def required_metrics(X, sections, most):
-    """Total required courses met, students meeting at least one, and sum of shares"""
+    """Total required courses met, students meeting at least one, and sum of shares,
+    computed independently of required_courses_met"""
     # a student gets at most one section per course, so sections count courses
     met = np.array([int(np.round(X[own, i]).sum()) for i, own in enumerate(sections)])
     share = np.divide(met, most, out=np.zeros(len(met)), where=most > 0).sum()
@@ -81,8 +83,6 @@ def test_required_integer_linear_program(seed, course_instance):
     ILP; without requirements, every objective matches the ILP's welfare"""
     students, schedule, valuations = course_instance(30, seed=seed, capacity_scale=0.02)
     required = valuations == 7
-    sections = required_sections(students, schedule, required)
-    most = most_required(students, schedule, sections)
 
     ilp = integer_linear_program(students, schedule, valuations=valuations)
     allocations = {
@@ -105,15 +105,43 @@ def test_required_integer_linear_program(seed, course_instance):
         assert welfare(X, valuations) <= welfare(ilp, valuations)
         allocations[objective] = X
 
-    metrics = {
-        name: required_metrics(X, sections, most) for name, X in allocations.items()
-    }
     for objective in objectives:
-        for name in allocations:
-            assert metrics[objective][objective] >= metrics[name][objective] - 1e-9
+        best = required_courses_met(
+            allocations[objective], students, schedule, required, objective
+        )
+        for X in allocations.values():
+            value = required_courses_met(X, students, schedule, required, objective)
+            assert best >= value - 1e-9
 
     for objective in objectives:
         X = required_integer_linear_program(
             students, schedule, valuations=valuations, objective=objective
         )
         assert welfare(X, valuations) == welfare(ilp, valuations)
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_required_courses_met(seed, course_instance):
+    """The metric matches a brute-force count on several allocations, and is 0 without
+    requirements"""
+    students, schedule, valuations = course_instance(30, seed=seed, capacity_scale=0.02)
+    required = valuations == 7
+    sections = required_sections(students, schedule, required)
+    most = most_required(students, schedule, sections)
+
+    allocations = [
+        integer_linear_program(students, schedule, valuations=valuations),
+        round_robin(students, schedule, valuations=valuations),
+        iterative_deferred_acceptance(
+            students, schedule, valuations=valuations, required=required
+        ),
+    ]
+    for X in allocations:
+        expected = required_metrics(X, sections, most)
+        assert expected["total"] > 0
+        for objective in ["total", "students", "share"]:
+            value = required_courses_met(X, students, schedule, required, objective)
+            assert value == pytest.approx(expected[objective])
+            assert required_courses_met(X, students, schedule, None, objective) == 0
+    with pytest.raises(ValueError):
+        required_courses_met(allocations[0], students, schedule, required, "other")
