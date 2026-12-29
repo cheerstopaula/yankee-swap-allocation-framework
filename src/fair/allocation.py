@@ -571,6 +571,54 @@ def required_integer_linear_program(
     return opt_alloc[: n * m].reshape(n, m).transpose()
 
 
+def leximin_integer_linear_program(
+    agents: list[BaseAgent], items: list[ScheduleItem], valuations=None
+):
+    """Integer linear program that is leximin in the number of items per agent
+
+    For k = 1, 2, ..., maximizes the number of agents with at least k items, keeping
+    the numbers reached for smaller k, until no agent can get k items. This is the same
+    as maximizing the smallest bundle size, then the second smallest, and so on.
+
+    Among the leximin allocations, returns one of maximum utilitarian welfare, as
+    integer_linear_program.
+
+    Args:
+        agents (list[BaseAgent]): List of agents from class BaseAgent
+        items (list[ScheduleItem]): List of items from class BaseItem
+        valuations (np.ndarray, optional): Agents by items valuations. Defaults to None
+            (binary valuations).
+
+    Returns:
+        X (type[np.ndarray]): allocation matrix, as in integer_linear_program
+    """
+    n, m = len(agents), len(items)
+    orig_students = [student.student for student in agents]
+    program = StudentAllocationProgram(orig_students, items).compile()
+    k = 1
+    while True:
+        # z_i = 1 only if agent i has at least k items: k z_i <= number of items of i
+        z = program.add_variables(n)
+        rows = scipy.sparse.lil_matrix((n, program.A.shape[1]))
+        for i in range(n):
+            rows[i, i * m : (i + 1) * m] = -1
+            rows[i, z[i]] = k
+        program.add_constraint(rows.tocsr(), np.zeros((n, 1)))
+        goal = np.zeros(program.A.shape[1])
+        goal[z] = 1
+        best = goal @ np.round(program.formulate(-goal).solve())
+        if best == 0:
+            break
+        # keep the number of agents with at least k items (an integer, hence the 0.5)
+        program.add_constraint(-goal.reshape(1, -1), np.array([[0.5 - best]]))
+        k += 1
+
+    if valuations is not None:
+        valuations = valuations.flatten()
+    opt_alloc = program.formulateUSW(valuations=valuations).solve()
+    return opt_alloc[: n * m].reshape(n, m).transpose()
+
+
 def serial_dictatorship(
     agents: list[BaseAgent], items: list[ScheduleItem], valuations=None
 ):

@@ -6,8 +6,10 @@ import pytest
 from fair.allocation import (
     integer_linear_program,
     iterative_deferred_acceptance,
+    leximin_integer_linear_program,
     required_integer_linear_program,
     round_robin,
+    yankee_swap,
 )
 from fair.optimization import student_constraints
 from fair.welfare_metrics import required_courses_met
@@ -145,3 +147,37 @@ def test_required_courses_met(seed, course_instance):
             assert required_courses_met(X, students, schedule, None, objective) == 0
     with pytest.raises(ValueError):
         required_courses_met(allocations[0], students, schedule, required, "other")
+
+
+def bundle_size_profile(X, num_students):
+    """Number of students with at least k items, for k = 1, 2, ...; a larger profile in
+    lexicographic order is a leximin improvement in bundle sizes"""
+    sizes = np.round(X[:, :num_students]).sum(axis=0)
+    return tuple(int(np.sum(sizes >= k)) for k in range(1, int(sizes.max()) + 2))
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_leximin_integer_linear_program(seed, course_instance):
+    """The leximin allocation is feasible, has a bundle size profile at least as good as
+    the other mechanisms' (strictly better than the ILP's on these instances), and no
+    more welfare than the ILP"""
+    students, schedule, valuations = course_instance(30, seed=seed, capacity_scale=0.02)
+    n = len(students)
+
+    X = leximin_integer_linear_program(students, schedule, valuations=valuations)
+    check_feasible(X, students, schedule)
+    ilp = integer_linear_program(students, schedule, valuations=valuations)
+    assert welfare(X, valuations) <= welfare(ilp, valuations)
+
+    profile = bundle_size_profile(X, n)
+    others = [
+        ilp,
+        round_robin(students, schedule, valuations=valuations),
+        iterative_deferred_acceptance(
+            students, schedule, valuations=valuations, required=valuations == 7
+        ),
+        yankee_swap(students, schedule, valuations=valuations),
+    ]
+    for other in others:
+        assert profile >= bundle_size_profile(other, n)
+    assert profile > bundle_size_profile(ilp, n)
