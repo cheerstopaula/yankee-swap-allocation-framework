@@ -174,21 +174,22 @@ def get_required_weights(
     return weights
 
 
-def get_most_required(
+def get_most_value(
     agents: list[BaseAgent], items: list[ScheduleItem], weights: type[np.ndarray]
 ):
-    """Most required courses each agent could meet in a bundle of their own
+    """Most value each agent could get in a bundle of their own, for integer weights
 
     Considers the agent's schedule constraints and course limit, and sections with no
-    seats, but not the other agents.
+    seats, but not the other agents. With the weights of get_required_weights, this is
+    the most required courses each agent could meet.
 
     Args:
         agents (list[BaseAgent]): List of agents from class BaseAgent
         items (list[ScheduleItem]): List of items from class BaseItem
-        weights (np.ndarray): Agents by items matrix, from get_required_weights
+        weights (np.ndarray): Agents by items matrix of integer weights
 
     Returns:
-        np.ndarray: Most required courses met by each agent
+        np.ndarray: Most value of each agent
     """
     capacities = np.array([item.capacity for item in items])
     most = np.zeros(len(agents), dtype=int)
@@ -506,6 +507,7 @@ def required_integer_linear_program(
     valuations=None,
     required=None,
     objective: str = "total",
+    time_limit: float = None,
 ):
     """Integer linear program that meets required courses as much as possible
 
@@ -530,6 +532,9 @@ def required_integer_linear_program(
         required (np.ndarray, optional): Agents by items boolean matrix, True where the
             agent marked the item as required. Defaults to None (no requirements).
         objective (str, optional): "total", "students" or "share". Defaults to "total".
+        time_limit (float, optional): Time limit in seconds for each of the two
+            solves; the best allocation found in time is returned. Defaults to None (no
+            limit).
 
     Returns:
         X (type[np.ndarray]): allocation matrix, as in integer_linear_program
@@ -554,7 +559,7 @@ def required_integer_linear_program(
             rows[row, y[row]] = 1
         program.add_constraint(rows.tocsr(), np.zeros((len(students), 1)))
     elif objective == "share":
-        most = get_most_required(agents, items, weights)
+        most = get_most_value(agents, items, weights)
         # fractions scaled by a common multiple of the denominators, to stay integers
         scale = np.lcm.reduce(most[most > 0]) if np.any(most > 0) else 1
         fractions = np.divide(scale, most, out=np.zeros(n), where=most > 0)
@@ -562,17 +567,20 @@ def required_integer_linear_program(
     else:
         raise ValueError(f"unknown objective: {objective}")
 
-    best = goal @ np.round(program.formulate(-goal).solve())
+    best = goal @ np.round(program.formulate(-goal).solve(time_limit))
     # keep the objective at its best (an integer, hence the margin of 0.5)
     program.add_constraint(-goal.reshape(1, -1), np.array([[0.5 - best]]))
     if valuations is not None:
         valuations = valuations.flatten()
-    opt_alloc = program.formulateUSW(valuations=valuations).solve()
+    opt_alloc = program.formulateUSW(valuations=valuations).solve(time_limit)
     return opt_alloc[: n * m].reshape(n, m).transpose()
 
 
 def leximin_integer_linear_program(
-    agents: list[BaseAgent], items: list[ScheduleItem], valuations=None
+    agents: list[BaseAgent],
+    items: list[ScheduleItem],
+    valuations=None,
+    time_limit: float = None,
 ):
     """Integer linear program that is leximin in the number of items per agent
 
@@ -588,6 +596,9 @@ def leximin_integer_linear_program(
         items (list[ScheduleItem]): List of items from class BaseItem
         valuations (np.ndarray, optional): Agents by items valuations. Defaults to None
             (binary valuations).
+        time_limit (float, optional): Time limit in seconds for each solve (one per k,
+            and the last for welfare); the best allocation found in time is returned.
+            Defaults to None (no limit).
 
     Returns:
         X (type[np.ndarray]): allocation matrix, as in integer_linear_program
@@ -606,7 +617,7 @@ def leximin_integer_linear_program(
         program.add_constraint(rows.tocsr(), np.zeros((n, 1)))
         goal = np.zeros(program.A.shape[1])
         goal[z] = 1
-        best = goal @ np.round(program.formulate(-goal).solve())
+        best = goal @ np.round(program.formulate(-goal).solve(time_limit))
         if best == 0:
             break
         # keep the number of agents with at least k items (an integer, hence the 0.5)
@@ -615,8 +626,205 @@ def leximin_integer_linear_program(
 
     if valuations is not None:
         valuations = valuations.flatten()
-    opt_alloc = program.formulateUSW(valuations=valuations).solve()
+    opt_alloc = program.formulateUSW(valuations=valuations).solve(time_limit)
     return opt_alloc[: n * m].reshape(n, m).transpose()
+
+
+def no_downward_envy_integer_linear_program(
+    agents: list[BaseAgent],
+    items: list[ScheduleItem],
+    valuations=None,
+    student_status_map: dict = None,
+    time_limit: float = None,
+    return_info: bool = False,
+):
+    """Integer linear program of maximum utilitarian welfare without downward envy
+
+    No agent envies an agent of lower status, where an agent's value for another's
+    bundle is that of its best feasible subset, as in the downward envy of
+    fair.fairness_metrics.EF_violations_responses. Without a student_status_map, every
+    agent is ahead of all agents after it, as in aceei.
+
+    The conflict constraints (time slots, one section per course) are the same for all
+    agents, so another agent's bundle is conflict-free for agent i, and i's best subset
+    of it is made of the total_courses items of it that i values most. For each pair of
+    agents i of higher status and k of lower status that desire some common item, the
+    program requires u_i >= that value, where u_i is i's own utility:
+
+    - if k cannot hold more of the common items than i's total_courses (one per course,
+      at most k's total_courses), as the sum of i's values for k's common items
+    - otherwise, as the sum of the largest total_courses of them, written linearly as
+      total_courses * t + sum_j s_j with s_j >= value of item j to i if k has it - t,
+      s_j >= 0 and t >= 0
+
+    This is exact when the agents' constraints are those conflicts, their desired items
+    and their total_courses; with further constraints, there is still no downward envy,
+    but the welfare may be below the optimum.
+
+    Args:
+        agents (list[BaseAgent]): List of agents from class BaseAgent, whose students
+            have total_courses
+        items (list[ScheduleItem]): List of items from class BaseItem
+        valuations (np.ndarray, optional): Agents by items valuations. Defaults to None
+            (binary valuations).
+        student_status_map (dict, optional): Maps agent -> status int, higher statuses
+            have priority. Defaults to None (status by order in the list of agents).
+        time_limit (float, optional): Time limit in seconds; the best allocation found
+            in time is returned. Defaults to None (no limit).
+        return_info (bool, optional): Also return a dictionary with the solver's
+            relative gap to the optimal welfare. Defaults to False.
+
+    Returns:
+        X (type[np.ndarray]): allocation matrix, as in integer_linear_program. If
+        return_info, also a dictionary of diagnostics.
+    """
+    n, m = len(agents), len(items)
+    if student_status_map is None:
+        statuses = -np.arange(n)
+    else:
+        statuses = np.array([student_status_map[agent] for agent in agents])
+    # as in aceei, only desired items have value
+    utilities = np.zeros((n, m))
+    for i, agent in enumerate(agents):
+        desired = agent.get_desired_items_indexes(items)
+        utilities[i, desired] = 1 if valuations is None else valuations[i, desired]
+    capacities = np.array([item.capacity for item in items])
+    desired = (utilities > 0) & (capacities > 0)
+    limits = np.array([agent.student.total_courses for agent in agents])
+    # indicator of the course of each item
+    courses = [items[j].value(agents[0].course) for j in range(m)] if n else []
+    _, course_index = np.unique(courses, return_inverse=True)
+    course_of = np.zeros((m, course_index.max() + 1 if m else 0))
+    course_of[np.arange(m), course_index] = 1
+
+    # pairs (i, k, common items), split by whether i can take all k holds of them
+    additive, top = [], []
+    for i in range(n):
+        lower = np.nonzero(statuses < statuses[i])[0]
+        common = desired[i] & desired[lower]
+        most = np.minimum((common @ course_of > 0).sum(axis=1), limits[lower])
+        for row in np.nonzero(common.any(axis=1))[0]:
+            pair = (i, lower[row], np.nonzero(common[row])[0])
+            (additive if most[row] <= limits[i] else top).append(pair)
+
+    orig_students = [student.student for student in agents]
+    program = StudentAllocationProgram(orig_students, items).compile()
+    u = program.add_variables(n, lb=0, ub=np.inf, integral=False)
+    t = program.add_variables(len(top), lb=0, ub=np.inf, integral=False)
+    s = program.add_variables(
+        sum(len(common) for _, _, common in top), lb=0, ub=np.inf, integral=False
+    )
+    # rows of the constraints <= 0, as (columns, values)
+    constraints = []
+    for i in range(n):  # u_i <= utility of i
+        js = np.nonzero(desired[i])[0]
+        constraints.append(([u[i], *(i * m + js)], [1, *(-utilities[i, js])]))
+    for i, k, common in additive:  # value of i for k's common items <= u_i
+        constraints.append(([*(k * m + common), u[i]], [*utilities[i, common], -1]))
+    start = 0
+    for p, (i, k, common) in enumerate(top):
+        s_p = s[start : start + len(common)]
+        start += len(common)
+        # total_courses of i * t + sum_j s_j <= u_i
+        constraints.append(([t[p], *s_p, u[i]], [limits[i], *np.ones(len(common)), -1]))
+        for j, s_j in zip(common, s_p):  # value of j to i if k has it - t - s_j <= 0
+            constraints.append(([k * m + j, t[p], s_j], [utilities[i, j], -1, -1]))
+    rows = np.repeat(np.arange(len(constraints)), [len(c) for c, _ in constraints])
+    cols = np.concatenate([c for c, _ in constraints])
+    vals = np.concatenate([v for _, v in constraints])
+    A = scipy.sparse.csr_matrix(
+        (vals, (rows, cols)), shape=(len(constraints), program.A.shape[1])
+    )
+    program.add_constraint(A, np.zeros((len(constraints), 1)))
+
+    if valuations is not None:
+        valuations = valuations.flatten()
+    opt_alloc = program.formulateUSW(valuations=valuations).solve(time_limit)
+    X = np.round(opt_alloc[: n * m]).reshape(n, m).transpose()
+
+    if not return_info:
+        return X
+    return X, {"mip_gap": program.mip_gap}
+
+
+def nash_welfare_integer_linear_program(
+    agents: list[BaseAgent],
+    items: list[ScheduleItem],
+    valuations=None,
+    time_limit: float = None,
+    return_info: bool = False,
+):
+    """Integer linear program of maximum Nash welfare
+
+    As usual when some agents must get zero utility, first maximizes the number of
+    agents with positive utility, then the sum of their log utilities (the log of the
+    Nash welfare of fair.welfare_metrics.nash_welfare).
+
+    Utilities are integers, so the log is exactly the minimum of the lines through
+    (k, log k) and (k + 1, log(k + 1)), for k up to the most utility the agent could
+    get in a bundle of their own: the program has one such constraint per line.
+
+    Args:
+        agents (list[BaseAgent]): List of agents from class BaseAgent
+        items (list[ScheduleItem]): List of items from class BaseItem
+        valuations (np.ndarray, optional): Agents by items matrix of integer values.
+            Defaults to None (binary valuations).
+        time_limit (float, optional): Time limit in seconds for each of the two
+            solves; the best allocation found in time is returned. Defaults to None (no
+            limit).
+        return_info (bool, optional): Also return a dictionary with the number of
+            agents with positive utility and the solver's relative gap to the optimal
+            sum of log utilities. Defaults to False.
+
+    Returns:
+        X (type[np.ndarray]): allocation matrix, as in integer_linear_program. If
+        return_info, also a dictionary of diagnostics.
+    """
+    n, m = len(agents), len(items)
+    # as in aceei, only desired items have value
+    utilities = np.zeros((n, m))
+    for i, agent in enumerate(agents):
+        desired = agent.get_desired_items_indexes(items)
+        utilities[i, desired] = 1 if valuations is None else valuations[i, desired]
+    # the most utility each agent could get in a bundle of their own
+    most = get_most_value(agents, items, utilities)
+    students = np.nonzero(most > 0)[0]
+
+    orig_students = [student.student for student in agents]
+    program = StudentAllocationProgram(orig_students, items).compile()
+    # for each agent who can get positive utility: utility u, indicator p that it is
+    # positive, and w = log u if p = 1, else 0
+    u = program.add_variables(len(students), lb=0, ub=np.inf, integral=False)
+    p = program.add_variables(len(students))
+    w = program.add_variables(len(students), lb=0, ub=np.inf, integral=False)
+    rows = scipy.sparse.lil_matrix((2 * len(students) + most.sum(), program.A.shape[1]))
+    row = 0
+    for r, i in enumerate(students):
+        rows[row, i * m : (i + 1) * m] = -utilities[i]  # u <= utility of i
+        rows[row, u[r]] = 1
+        rows[row + 1, [p[r], u[r]]] = [1, -1]  # p = 1 only if u >= 1
+        rows[row + 2, [w[r], p[r]]] = [1, -np.log(most[i])]  # w = 0 if p = 0
+        row += 3
+        for k in range(1, most[i]):
+            # w <= log k + slope (u - k) if p = 1, and w <= slope u if p = 0
+            slope = np.log(k + 1) - np.log(k)
+            rows[row, [w[r], u[r], p[r]]] = [1, -slope, k * slope - np.log(k)]
+            row += 1
+    program.add_constraint(rows[:row].tocsr(), np.zeros((row, 1)))
+
+    goal = np.zeros(program.A.shape[1])
+    goal[p] = 1
+    positive = goal @ np.round(program.formulate(-goal).solve(time_limit))
+    # keep the number of agents with positive utility (an integer, hence the 0.5)
+    program.add_constraint(-goal.reshape(1, -1), np.array([[0.5 - positive]]))
+    goal = np.zeros(program.A.shape[1])
+    goal[w] = 1
+    opt_alloc = program.formulate(-goal).solve(time_limit)
+    X = np.round(opt_alloc[: n * m]).reshape(n, m).transpose()
+
+    if not return_info:
+        return X
+    return X, {"positive": int(positive), "mip_gap": program.mip_gap}
 
 
 def serial_dictatorship(

@@ -7,12 +7,16 @@ from fair.allocation import (
     integer_linear_program,
     iterative_deferred_acceptance,
     leximin_integer_linear_program,
+    nash_welfare_integer_linear_program,
+    no_downward_envy_integer_linear_program,
     required_integer_linear_program,
     round_robin,
+    serial_dictatorship,
     yankee_swap,
 )
+from fair.fairness_metrics import EF_violations_responses
 from fair.optimization import student_constraints
-from fair.welfare_metrics import required_courses_met
+from fair.welfare_metrics import nash_welfare, required_courses_met
 
 
 def required_sections(students, schedule, required):
@@ -121,6 +125,15 @@ def test_required_integer_linear_program(seed, course_instance):
         )
         assert welfare(X, valuations) == welfare(ilp, valuations)
 
+    # a time limit the solves stay within gives the same allocation quality
+    X = required_integer_linear_program(
+        students, schedule, valuations=valuations, required=required, time_limit=60
+    )
+    assert welfare(X, valuations) == welfare(allocations["total"], valuations)
+    assert required_courses_met(
+        X, students, schedule, required
+    ) == required_courses_met(allocations["total"], students, schedule, required)
+
 
 @pytest.mark.parametrize("seed", [0, 1])
 def test_required_courses_met(seed, course_instance):
@@ -181,3 +194,105 @@ def test_leximin_integer_linear_program(seed, course_instance):
     for other in others:
         assert profile >= bundle_size_profile(other, n)
     assert profile > bundle_size_profile(ilp, n)
+
+    # a time limit the solves stay within gives the same allocation quality
+    Y = leximin_integer_linear_program(
+        students, schedule, valuations=valuations, time_limit=60
+    )
+    assert bundle_size_profile(Y, n) == profile
+    assert welfare(Y, valuations) == welfare(X, valuations)
+
+
+@pytest.mark.parametrize("by_status", [True, False])
+@pytest.mark.parametrize("seed", [0, 1])
+def test_no_downward_envy_integer_linear_program(seed, by_status, course_instance):
+    """The allocation is feasible and has no downward envy by the framework's metric
+    (across statuses, or toward any later student without them), where the ILP's has
+    some; its welfare is below the ILP's and at least that of serial dictatorship in
+    the order of the students, which has no downward envy either"""
+    students, schedule, valuations = course_instance(30, seed=seed, capacity_scale=0.01)
+    n = len(students)
+    statuses = {student: 3 - i // 10 for i, student in enumerate(students)}
+    ranks = {student: n - i for i, student in enumerate(students)}
+    status_map = statuses if by_status else ranks
+
+    X, info = no_downward_envy_integer_linear_program(
+        students,
+        schedule,
+        valuations=valuations,
+        student_status_map=statuses if by_status else None,
+        return_info=True,
+    )
+    check_feasible(X, students, schedule)
+    assert info["mip_gap"] <= 1e-4
+    envy = EF_violations_responses(X, students, schedule, valuations, status_map)
+    assert envy[4] == 0
+
+    ilp = integer_linear_program(students, schedule, valuations=valuations)
+    envy = EF_violations_responses(ilp, students, schedule, valuations, status_map)
+    assert envy[4] > 0
+    assert welfare(X, valuations) < welfare(ilp, valuations)
+
+    sd = serial_dictatorship(students, schedule, valuations=valuations)
+    envy = EF_violations_responses(sd, students, schedule, valuations, status_map)
+    assert envy[4] == 0
+    assert welfare(X, valuations) >= welfare(sd, valuations)
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_no_downward_envy_integer_linear_program_exact(seed, course_instance):
+    """With more seats, the ILP's allocation has no envy toward later students, so the
+    optimum without downward envy is the ILP's welfare; reaching it shows the envy
+    constraints are not stricter than needed (here, students' best subsets of others'
+    bundles are often limited by their total_courses)"""
+    students, schedule, valuations = course_instance(20, seed=seed, capacity_scale=0.2)
+    n = len(students)
+    ranks = {student: n - i for i, student in enumerate(students)}
+    ilp = integer_linear_program(students, schedule, valuations=valuations)
+    envy = EF_violations_responses(ilp, students, schedule, valuations, ranks)
+    assert envy[4] == 0
+
+    X = no_downward_envy_integer_linear_program(
+        students, schedule, valuations=valuations
+    )
+    assert welfare(X, valuations) == welfare(ilp, valuations)
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_nash_welfare_integer_linear_program(seed, course_instance):
+    """The allocation is feasible and at least as good as the other mechanisms' by the
+    framework's Nash welfare metric: no more agents with zero utility, and with as many,
+    no smaller Nash welfare (up to the solver's tolerance); with a time limit, the
+    result is still a feasible allocation"""
+    students, schedule, valuations = course_instance(30, seed=seed, capacity_scale=0.02)
+    n = len(students)
+
+    X, info = nash_welfare_integer_linear_program(
+        students, schedule, valuations=valuations, return_info=True
+    )
+    check_feasible(X, students, schedule)
+    zeros, nsw = nash_welfare(X, students, schedule, valuations=valuations)
+    assert info["positive"] == n - zeros
+    assert info["mip_gap"] <= 1e-4
+
+    others = [
+        integer_linear_program(students, schedule, valuations=valuations),
+        leximin_integer_linear_program(students, schedule, valuations=valuations),
+        round_robin(students, schedule, valuations=valuations),
+        yankee_swap(students, schedule, valuations=valuations),
+    ]
+    better = 0
+    for other in others:
+        other_zeros, other_nsw = nash_welfare(
+            np.round(other[:, :n]), students, schedule, valuations=valuations
+        )
+        assert zeros <= other_zeros
+        if zeros == other_zeros:
+            assert nsw >= other_nsw * (1 - 1e-3)
+            better += nsw > other_nsw + 1e-9
+    assert better > 0
+
+    X = nash_welfare_integer_linear_program(
+        students, schedule, valuations=valuations, time_limit=0.5
+    )
+    check_feasible(X, students, schedule)

@@ -155,16 +155,25 @@ class IntegerLinearProgram:
         # no weight on variables beyond the allocation
         return self.formulate(np.concatenate([c, np.zeros(len(self.extra_lb))]))
 
-    def solve(self):
+    def solve(self, time_limit: float = None):
         """Solve using scipy.optimize.milp (Mixed Integer Linear Programming)
 
+        With a time limit, the best solution found in time is returned, and
+        self.mip_gap holds the solver's relative gap to the optimum (0 when optimal).
+
+        Args:
+            time_limit (float, optional): Time limit in seconds. Defaults to None (no
+                limit).
+
         Raises:
-            ValueError: Thrown if no optimal solutuion was found
+            ValueError: Thrown if no optimal solutuion was found (or, with a time
+                limit, no solution at all)
 
         Returns:
             np.ndarray: optimal allocation, followed by any added variables
         """
         num_allocation = self.A.shape[1] - len(self.extra_lb)
+        options = {} if time_limit is None else {"time_limit": time_limit}
         res = scipy.optimize.milp(
             c=self.c,
             integrality=np.concatenate(
@@ -172,10 +181,12 @@ class IntegerLinearProgram:
             ),
             bounds=self.bounds,
             constraints=self.constraint,
+            options=options,
         )
 
-        if not res.success:
+        if not res.success and (time_limit is None or res.x is None):
             raise ValueError("no optimal solution found")
+        self.mip_gap = res.mip_gap
 
         return res.x
 

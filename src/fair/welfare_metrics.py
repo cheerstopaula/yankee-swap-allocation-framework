@@ -3,7 +3,7 @@ import numpy as np
 from .agent import BaseAgent
 from .allocation import (
     get_bundle_from_allocation_matrix,
-    get_most_required,
+    get_most_value,
     get_required_weights,
 )
 from .item import ScheduleItem
@@ -163,7 +163,7 @@ def required_courses_met(
     elif objective == "students":
         return np.sum(met > 0)
     elif objective == "share":
-        most = get_most_required(agents, items, weights)
+        most = get_most_value(agents, items, weights)
         return np.divide(met, most, out=np.zeros(len(met)), where=most > 0).sum()
     else:
         raise ValueError(f"unknown objective: {objective}")
